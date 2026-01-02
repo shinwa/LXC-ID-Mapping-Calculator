@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>LXC ID Map Calculator</title>
+    <style>
+      body {
+        font-family: sans-serif;
+        line-height: 1.6;
+        max-width: 800px;
+        margin: 20px auto;
+        padding: 0 20px;
+        background: #f4f4f9;
+      }
+      .card {
+        background: white;
+        padding: 20px;
+        border-radius: 8px;
+        box-shadow: 0 2px 5px rgba(0, 0, 0, 0.1);
+        margin-bottom: 20px;
+      }
+      h1 {
+        color: #2c3e50;
+      }
+      .row {
+        display: flex;
+        gap: 10px;
+        margin-bottom: 10px;
+        align-items: center;
+      }
+      input {
+        padding: 8px;
+        border: 1px solid #ccc;
+        border-radius: 4px;
+        width: 100px;
+      }
+      button {
+        padding: 8px 15px;
+        cursor: pointer;
+        border: none;
+        border-radius: 4px;
+        background: #3498db;
+        color: white;
+      }
+      button:hover {
+        background: #2980b9;
+      }
+      button.remove {
+        background: #e74c3c;
+      }
+      pre {
+        background: #2d3436;
+        color: #dfe6e9;
+        padding: 15px;
+        border-radius: 5px;
+        overflow-x: auto;
+        position: relative;
+      }
+      .copy-btn {
+        position: absolute;
+        right: 10px;
+        top: 10px;
+        background: #555;
+        font-size: 12px;
+      }
+      .label {
+        font-weight: bold;
+        width: 120px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>LXC ID Map Calculator</h1>
+    <p>
+      Enter the Host and Container mappings. This calculator handles
+      non-contiguous ID ranges for unprivileged containers.
+    </p>
+
+    <div class="card">
+      <h3>UID Mappings</h3>
+      <div id="uid-container">
+        <div class="row">
+          <span class="label">Host UID:</span>
+          <input type="number" class="host-uid" value="1000" />
+          <span class="label">LXC UID:</span>
+          <input type="number" class="lxc-uid" value="1000" />
+          <button onclick="this.parentElement.remove()">Remove</button>
+        </div>
+      </div>
+      <button onclick="addRow('uid-container', 'host-uid', 'lxc-uid')">
+        + Add UID Mapping
+      </button>
+    </div>
+
+    <div class="card">
+      <h3>GID Mappings</h3>
+      <div id="gid-container">
+        <div class="row">
+          <span class="label">Host GID:</span>
+          <input type="number" class="host-gid" value="999" />
+          <span class="label">LXC GID:</span>
+          <input type="number" class="lxc-gid" value="999" />
+          <button onclick="this.parentElement.remove()">Remove</button>
+        </div>
+      </div>
+      <button onclick="addRow('gid-container', 'host-gid', 'lxc-gid')">
+        + Add GID Mapping
+      </button>
+    </div>
+
+    <button
+      style="width: 100%; padding: 15px; font-size: 18px; background: #27ae60"
+      onclick="generateConfig()"
+    >
+      Generate Configuration
+    </button>
+
+    <div id="output-area" style="display: none">
+      <h3>1. Add to /etc/pve/lxc/[ID].conf</h3>
+      <pre id="conf-output"></pre>
+
+      <h3>2. Add to Host /etc/subuid</h3>
+      <p style="font-size: 12px; color: #666;">First lines are explicit mappings, following lines are gap ranges (100000+ range)</p>
+      <pre id="subuid-output"></pre>
+
+      <h3>3. Add to Host /etc/subgid</h3>
+      <p style="font-size: 12px; color: #666;">First lines are explicit mappings, following lines are gap ranges (100000+ range)</p>
+      <pre id="subgid-output"></pre>
+    </div>
+
+    <script>
+      function addRow(containerId, hostClass, lxcClass) {
+        const div = document.createElement("div");
+        div.className = "row";
+        div.innerHTML = `
+            <span class="label">Host:</span> <input type="number" class="${hostClass}">
+            <span class="label">LXC:</span> <input type="number" class="${lxcClass}">
+            <button class="remove" onclick="this.parentElement.remove()">Remove</button>
+        `;
+        document.getElementById(containerId).appendChild(div);
+      }
+
+      function calculateRanges(mappings, type) {
+        // mappings: [{host, lxc}]
+        // Sort by container ID
+        mappings.sort((a, b) => a.lxc - b.lxc);
+
+        let lastLxc = 0;
+        let lastHostOffset = 100000;
+        let result = [];
+        let subFile = [];
+        let gapSubFile = [];
+
+        mappings.forEach((m) => {
+          // Gap before this mapping
+          if (m.lxc > lastLxc) {
+            const gapSize = m.lxc - lastLxc;
+            result.push(
+              `lxc.idmap: ${type} ${lastLxc} ${lastHostOffset} ${gapSize}`
+            );
+            // Add gap range to subuid/subgid
+            gapSubFile.push(`root:${lastHostOffset}:${gapSize}`);
+          }
+          // The explicit mapping itself
+          result.push(`lxc.idmap: ${type} ${m.lxc} ${m.host} 1`);
+          subFile.push(`root:${m.host}:1`);
+
+          lastLxc = m.lxc + 1;
+          lastHostOffset = 100000 + lastLxc;
+        });
+
+        // Final gap
+        if (lastLxc <= 65535) {
+          const finalGapSize = 65536 - lastLxc;
+          result.push(
+            `lxc.idmap: ${type} ${lastLxc} ${lastHostOffset} ${finalGapSize}`
+          );
+          // Add final gap range to subuid/subgid
+          gapSubFile.push(`root:${lastHostOffset}:${finalGapSize}`);
+        }
+
+        // Combine explicit mappings and gap ranges
+        const combinedSub = [...subFile, ...gapSubFile];
+
+        return { lines: result, sub: combinedSub };
+      }
+
+      function generateConfig() {
+        const uids = Array.from(
+          document.querySelectorAll("#uid-container .row")
+        )
+          .map((row) => ({
+            host: parseInt(row.querySelector(".host-uid").value),
+            lxc: parseInt(row.querySelector(".lxc-uid").value),
+          }))
+          .filter((item) => !isNaN(item.host));
+
+        const gids = Array.from(
+          document.querySelectorAll("#gid-container .row")
+        )
+          .map((row) => ({
+            host: parseInt(row.querySelector(".host-gid").value),
+            lxc: parseInt(row.querySelector(".lxc-gid").value),
+          }))
+          .filter((item) => !isNaN(item.host));
+
+        const uidRes = calculateRanges(uids, "u");
+        const gidRes = calculateRanges(gids, "g");
+
+        document.getElementById("conf-output").textContent =
+          uidRes.lines.join("\n") + "\n" + gidRes.lines.join("\n");
+        document.getElementById("subuid-output").textContent =
+          uidRes.sub.join("\n");
+        document.getElementById("subgid-output").textContent =
+          gidRes.sub.join("\n");
+
+        document.getElementById("output-area").style.display = "block";
+        window.scrollTo(0, document.body.scrollHeight);
+      }
+    </script>
+  </body>
+</html>
